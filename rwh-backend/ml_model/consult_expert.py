@@ -11,6 +11,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE = BASE_DIR / "INDIA_HYDROLOGY_FINAL_LABELED.parquet"
 MODEL_FILE = BASE_DIR / "hydro_ultimate_rf_model.pkl"
 
+# 20 physical features used by the model (13 climatological + 2 geotechnical + 5 topographic)
 FEATURES = [
     "annual_avg_mm",
     "recent_10yr_avg_mm",
@@ -39,6 +40,7 @@ _MODEL_BUNDLE_CACHE = None
 
 
 def load_system():
+    """Load the Parquet dataset and the trained model once and keep them in memory."""
     global _DF_CACHE, _MODEL_BUNDLE_CACHE
 
     if _DF_CACHE is None or _MODEL_BUNDLE_CACHE is None:
@@ -49,6 +51,7 @@ def load_system():
 
 
 def get_nearest_grid(target_lat, target_lon, df):
+    """Vectorised Euclidean distance to every grid-cell centroid; return the nearest cell."""
     distances = np.sqrt(
         (df["LATITUDE"] - target_lat) ** 2 + (df["LONGITUDE"] - target_lon) ** 2
     )
@@ -56,30 +59,30 @@ def get_nearest_grid(target_lat, target_lon, df):
     return df.loc[nearest_idx]
 
 
+def zone_number(label):
+    """'Zone 4: Storage Priority (...)' -> 4"""
+    try:
+        return int(str(label).split(":")[0].replace("Zone", "").strip())
+    except ValueError:
+        return 0
+
+
 def consult_location(target_lat, target_lon, rooftop_area=150.0):
     df, bundle = load_system()
 
     model = bundle["model"]
-    scaler = bundle["scaler"]
-    label_map = bundle["label_map"]
+    features = bundle.get("features", FEATURES)
+    label_map = bundle.get("label_map", {})
 
     grid = get_nearest_grid(target_lat, target_lon, df)
 
-# 🔥 Use correct features from scaler
-    model_features = scaler.feature_names_in_
-
-    X_input = grid[model_features].to_frame().T
-
-# Scale
-    X_scaled = scaler.transform(X_input)
-
-# Predict
-    predicted_class = model.predict(X_scaled)[0]
-
-# Map label
+    # Model input: the 20 physical features of the matched grid cell
+    X_input = grid[features].to_frame().T.astype(float)
+    predicted_class = model.predict(X_input)[0]
     predicted_label = label_map.get(predicted_class, str(predicted_class))
+    zone = zone_number(predicted_label)
 
-    # Extract useful real-world variables
+    # Real-world variables of the matched cell
     rain = float(grid["recent_10yr_avg_mm"])
     peak_storm = float(grid["peak_daily_mm"])
     dry_days = float(grid["avg_max_dry_days"])
@@ -87,8 +90,11 @@ def consult_location(target_lat, target_lon, rooftop_area=150.0):
     sand = float(grid["avg_sand_pct"])
     slope = float(grid["SLOPE_DEG"])
     rugged = float(grid["RUGGEDNESS_TRI"])
+    recharge_type = grid.get("recommended_structure", None)
+    if not recharge_type or str(recharge_type) == "None":
+        recharge_type = "Recharge Pit"
 
-    # Rooftop harvest estimate
+    # Rooftop harvest estimate: rainfall (mm) x area (m2) x runoff coefficient = litres per year
     runoff_coefficient = 0.85
     harvest_liters = round(rain * float(rooftop_area) * runoff_coefficient, 2)
 
@@ -99,48 +105,51 @@ def consult_location(target_lat, target_lon, rooftop_area=150.0):
         "10000 liters"
     )
 
-    # Engineering interpretation based on actual model labels
+    # Engineering interpretation of the predicted zone
     structure = "Custom Assessment Required"
-    warning = "Standard operational parameters."
     recharge_feasibility = "Moderate"
+    warning = "Standard operational parameters."
 
-    if predicted_label == "High Potential":
-        structure = "Standard Recharge Pit with Desilting Chamber"
+    if zone == 1:
+        structure = f"Dual System (Filter -> Storage Tank + {recharge_type})"
         recharge_feasibility = "High"
-
-        if peak_storm > 150:
-            warning = (
-                f"HIGH POTENTIAL with flash-flood risk: extreme historical storm "
-                f"({peak_storm:.0f} mm/day). Upsize overflow pipes by 30%."
-            )
-        else:
-            warning = (
-                f"Excellent recharge conditions. Sand content: {sand:.1f}%, "
-                f"slope: {slope:.1f}°."
-            )
-
-    elif predicted_label == "Moderate Suitability":
+        warning = (
+            f"Both harvesting and recharge are suitable. Sand: {sand:.1f}%, "
+            f"slope: {slope:.1f} deg. Use overflow from the tank to feed the recharge structure."
+        )
+    elif zone == 2:
+        structure = f"{recharge_type} with Desilting Chamber"
+        recharge_feasibility = "High"
+        warning = (
+            f"Favourable soil and terrain for artificial recharge. Sand: {sand:.1f}%, "
+            f"clay: {clay:.1f}%, slope: {slope:.1f} deg."
+        )
+    elif zone == 3:
+        structure = "Storage Tank / Above-Ground Cistern (no recharge pit)"
+        recharge_feasibility = "Low"
+        warning = (
+            f"Impermeable clayey soil (clay {clay:.1f}%). Infiltration is poor: "
+            f"store the water, do not recharge."
+        )
+    elif zone == 4:
+        structure = "Storage Tank with Overflow Diversion (artificial recharge unsafe)"
+        recharge_feasibility = "Low"
+        warning = (
+            f"Hilly/rugged terrain (slope {slope:.1f} deg, TRI {rugged:.0f}). "
+            f"Recharge structures risk slope instability and flash floods."
+        )
+    elif zone == 5:
         structure = "Hybrid System (Filter -> Tank -> Soak Pit)"
         recharge_feasibility = "Moderate"
         warning = (
-            f"Moderate suitability. Longest dry spell is {dry_days:.0f} days. "
-            f"Tank sizing should prioritize longer dry periods."
+            f"Mixed/moderate potential. Longest dry spell is {dry_days:.0f} days, "
+            f"so tank sizing should prioritise long dry periods."
         )
 
-    elif predicted_label == "Water Stressed":
-        structure = "Storage Tank + Controlled Recharge"
-        recharge_feasibility = "Low"
-        warning = (
-            f"Water stressed zone. Recharge performance may be limited. "
-            f"Clay: {clay:.1f}%, Sand: {sand:.1f}%."
-        )
-
-    elif predicted_label == "Critical Scarcity":
-        structure = "Above-Ground Cistern / Conservation Storage"
-        recharge_feasibility = "Low"
-        warning = (
-            f"Critical scarcity zone. Prioritize storage over infiltration. "
-            f"Peak storm: {peak_storm:.0f} mm/day, slope: {slope:.1f}°."
+    if peak_storm > 150:
+        warning += (
+            f" Extreme historical storm ({peak_storm:.0f} mm/day): upsize gutters and "
+            f"overflow pipes by 30%."
         )
 
     return {
@@ -164,7 +173,9 @@ def consult_location(target_lat, target_lon, rooftop_area=150.0):
 
 if __name__ == "__main__":
     try:
-        result = consult_location(29.6, 74.3, rooftop_area=150)
-        print(result)
+        for name, lat, lon in [("Jalandhar", 31.33, 75.58), ("New Delhi", 28.61, 77.21),
+                               ("Shimla", 31.10, 77.17), ("Pune", 18.52, 73.86), ("Jaipur", 26.91, 75.79)]:
+            r = consult_location(lat, lon, rooftop_area=150)
+            print(f"{name:10s} -> {r['hydrology_zone']} | {r['structure_type']} | {r['annual_potential']} L/yr")
     except FileNotFoundError:
         print("Error: Dataset or model file not found in ml_model folder.")

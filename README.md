@@ -30,6 +30,21 @@
 
 ---
 
+## 🤖 Model
+
+The trained model and its dataset files live in `rwh-backend/ml_model`. The classifier is a Random Forest trained on **4,964 grid cells** with **20 features** (13 climatological, 2 geotechnical, 5 topographic) to predict **5 expert hydrology zones**.
+
+To retrain it:
+
+```bash
+pip install imbalanced-learn
+python ml_model/train_zone_model.py
+```
+
+Evaluation results — accuracy, per-class precision/recall/F1, confusion matrix and feature importance — are written to `model_metrics.json`.
+
+---
+
 ## ⚙️ Running the Project Locally
 
 ### 1. Clone the repository
